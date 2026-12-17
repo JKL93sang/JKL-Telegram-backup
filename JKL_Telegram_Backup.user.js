@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JKL Telegram Backup
 // @namespace    https://github.com/JKL93sang
-// @version      0.2.8
+// @version      0.2.9
 // @description  Telegram WebK: telechargement unitaire ou selection multiple de photos/videos avec noms lisibles.
 // @author       JKL
 // @match        https://web.telegram.org/*
@@ -19,7 +19,7 @@
 // ==/UserScript==
 
 /*
- * v0.2.8 - WebK only, no external services.
+ * v0.2.9 - WebK only, no external services.
  * SOLO / selection: fetch original media Blob, GM_download into profile folder.
  * ALL: paginate the accessible history with Telegram's getHistory media filters.
  * Sequential queue, explicit stop, progress, persistent success ledger/resume.
@@ -536,17 +536,15 @@
   }
 
 
+
   function normalizedDiskName(value) {
     return String(value ?? '').normalize('NFKC').trim().toLowerCase();
   }
 
-  // JKL file names encode Telegram's message date and original media name.
-  // Browsers may insert " (1)" before the extension when an earlier copy
-  // exists. Profile titles can also have changed between script versions.
-  // Match exact names first, or match the complete date + original suffix
-  // inside the folder explicitly chosen by the user.
+  // Firefox appends either " (1)" or "(1)" before the extension. The latter
+  // form is present in the user's real folder and was missed by v0.2.8.
   function diskCanonicalName(name) {
-    return String(name).replace(/ \([1-9]\d*\)(?=\.[^.]+$)/, '');
+    return String(name).replace(/ ?\([1-9]\d*\)(?=\.[^.]+$)/, '');
   }
 
   function diskMediaSuffix(name) {
@@ -556,6 +554,29 @@
     return result ? result[1] : null;
   }
 
+  function diskTimestamp(value) {
+    const m = String(value).match(
+      /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/
+    );
+    if (!m) return null;
+    const time = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+    return Number.isFinite(time) ? time : null;
+  }
+
+  function parseDiskMediaName(name) {
+    const normalized = diskCanonicalName(name);
+    const match = normalized.match(
+      / - (\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}) - (.+)\.([^.]+)$/
+    );
+    if (!match) return null;
+    const mediaName = normalizedDiskName(match[2] + '.' + match[3]);
+    return {
+      mediaName,
+      timestamp:diskTimestamp(match[1]),
+      photo:/^photo_\d+\.jpg$/.test(mediaName)
+    };
+  }
+
   function addDiskCandidate(map, key, record) {
     if (!key) return;
     const group = map.get(key) || [];
@@ -563,8 +584,9 @@
     map.set(key, group);
   }
 
-  // Folder selection is explicit and temporary. We never touch the contents:
-  // Firefox exposes only filenames, byte lengths and relative paths.
+  // A directory listing exposes names/size only (no media contents).
+  // Index one *logical* media identity per photo_<mid> or per document
+  // filename + byte size + close timestamp cluster, not per physical copy.
   function indexLocalFolder(files, ctx) {
     if (!ctx || ctx.peerId == null || !ctx.profile) {
       throw new Error('Conversation Telegram non identifiée pour le dossier.');
@@ -595,10 +617,6 @@
         profileFiles.push({path, name:parts[2], size});
       }
     }
-    // Prefer a direct profile folder, or the profile subfolder in a parent.
-    // For renamed/moved profile folders, allow the chosen folder itself only
-    // if it contains recognizable JKL filenames; the Telegram-history
-    // preflight must then independently confirm their identity.
     const ownFiles = ownRoot ? directFiles : profileFiles;
     const legacyDirect = !ownRoot && profileFiles.length === 0 &&
       directFiles.some(f => diskMediaSuffix(diskCanonicalName(f.name)));
@@ -608,45 +626,96 @@
         '". Choisis directement son dossier ou le dossier parent contenant "' +
         ctx.profile + '". Aucun téléchargement lancé.');
     }
+
     const index = new Map(), suffixIndex = new Map();
-    let relevant = 0;
+    const photoIndex = new Map(), docIndex = new Map();
+    const docGroups = new Map(), records = [];
     for (const file of relevantFiles) {
-      const record = {path:file.path, size:file.size};
-      const exact = normalizedDiskName(file.name);
-      addDiskCandidate(index, exact, record);
-      const base = diskCanonicalName(file.name);
-      if (base !== file.name) {
-        // Uniquified downloads are not necessarily the same media, so
-        // require the complete date/name suffix and correct document size.
-        addDiskCandidate(suffixIndex, diskMediaSuffix(base), record);
+      const parsed = parseDiskMediaName(file.name);
+      const record = {
+        path:file.path, size:file.size, parsed,
+        logicalKey:'path:' + file.path
+      };
+      records.push(record);
+      addDiskCandidate(index, normalizedDiskName(file.name), record);
+      const normalized = diskCanonicalName(file.name);
+      if (normalized !== file.name) {
+        addDiskCandidate(suffixIndex, diskMediaSuffix(normalized), record);
       }
       addDiskCandidate(suffixIndex, diskMediaSuffix(file.name), record);
-      relevant++;
+
+      if (parsed?.photo) {
+        record.logicalKey = 'photo:' + parsed.mediaName;
+        addDiskCandidate(photoIndex, parsed.mediaName, record);
+      } else if (parsed && parsed.timestamp != null) {
+        // Documents lack the stable message ID in our filename format.
+        // Match only the original name, exact byte length and a 30 s
+        // timestamp window. Repeated copies within that interval are one
+        // logical document, not proof of distinct Telegram messages.
+        const groupKey = parsed.mediaName + ':' + record.size;
+        addDiskCandidate(docGroups, groupKey, record);
+        addDiskCandidate(docIndex, parsed.mediaName, record);
+      }
     }
+    for (const [groupKey, group] of docGroups) {
+      group.sort((a, b) => a.parsed.timestamp - b.parsed.timestamp);
+      let clusterStart = null;
+      for (const record of group) {
+        if (clusterStart == null ||
+            record.parsed.timestamp - clusterStart > 30000) {
+          clusterStart = record.parsed.timestamp;
+        }
+        record.logicalKey = 'doc:' + groupKey + ':' + clusterStart;
+      }
+    }
+    const logicalMediaCount = new Set(records.map(r => r.logicalKey)).size;
     return {
       ctx:{peerId:ctx.peerId, threadId:ctx.threadId},
       profile:ctx.profile, root, ownRoot:ownRoot && !legacyDirect,
-      legacyDirect, index, suffixIndex,
-      totalFiles:selected.length, relevant, sessionDownloaded:new Set()
+      legacyDirect, index, suffixIndex, photoIndex, docIndex,
+      totalFiles:selected.length, relevant:records.length,
+      logicalMediaCount, duplicateCopies:records.length - logicalMediaCount,
+      sessionDownloaded:new Set()
     };
   }
 
   function findExistingDiskFile(folder, ctx, name, info, usedFiles) {
     if (!folder || !sameBackupChat(folder.ctx, ctx) ||
         folder.profile !== ctx.profile) return false;
+    const expected = parseDiskMediaName(name);
     const exact = folder.index.get(normalizedDiskName(name)) || [];
     const suffix = folder.suffixIndex.get(diskMediaSuffix(name)) || [];
+    const stablePhotos = info.media?._ === 'photo' && expected?.photo
+      ? (folder.photoIndex.get(expected.mediaName) || []) : [];
+    const nearDocuments = info.media?._ === 'document' && expected && !expected.photo
+      ? (folder.docIndex.get(expected.mediaName) || []) : [];
     const visited = new Set();
-    for (const file of [...exact, ...suffix]) {
-      if (visited.has(file.path) || usedFiles?.has(file.path)) continue;
+    for (const file of [...exact, ...suffix, ...stablePhotos, ...nearDocuments]) {
+      if (visited.has(file.path) || usedFiles?.has(file.logicalKey)) continue;
       visited.add(file.path);
       if (!Number.isFinite(file.size) || file.size <= 0) continue;
       if (info.media?._ === 'document') {
         const declared = Number(info.media.size);
-        if (Number.isFinite(declared) && declared > 0 &&
+        if (!Number.isFinite(declared) || declared <= 0 ||
             file.size !== declared) continue;
+        // Exact names include the same timestamp; fallback document
+        // matches MUST stay within the 30 s drift observed in local files.
+        if (normalizedDiskName(name) !== normalizedDiskName(
+            file.path.split('/').pop()) &&
+            diskMediaSuffix(name) !== diskMediaSuffix(
+              file.path.split('/').pop())) {
+          if (!expected || !file.parsed ||
+              file.parsed.mediaName !== expected.mediaName ||
+              expected.timestamp == null || file.parsed.timestamp == null ||
+              Math.abs(file.parsed.timestamp - expected.timestamp) > 30000) {
+            continue;
+          }
+        }
+      } else if (expected?.photo && file.parsed?.photo &&
+                 file.parsed.mediaName !== expected.mediaName) {
+        continue;
       }
-      usedFiles?.add(file.path);
+      usedFiles?.add(file.logicalKey);
       return true;
     }
     return false;
@@ -663,6 +732,7 @@
     return folder
       ? 'Dossier contrôlé : ' + folder.root +
         ' · ' + folder.relevant + ' fichier(s) indexés' +
+        ' · ' + folder.logicalMediaCount + ' média(s) distinct(s)' +
         (folder.legacyDirect ? ' (dossier renommé : vérification requise)' : '')
       : 'Dossier local : non sélectionné (reprise par historique uniquement).';
   }
@@ -721,18 +791,18 @@
     job.diskPreflightPages = inspectedPages;
     // A handful of hits among hundreds of files almost certainly indicates
     // a folder-identity or filename mismatch, not hundreds of missing files.
-    const comparable = Math.min(found, folder.relevant);
+    const comparable = Math.min(found, folder.logicalMediaCount);
     const needed = comparable >= 10 ? Math.max(2, Math.ceil(comparable * 0.20)) : 1;
     if (matched < needed) {
       throw new Error('Vérification du dossier : ' + matched + '/' +
-        folder.relevant + ' fichier(s) reconnus parmi ' + found +
+        folder.logicalMediaCount + ' médias locaux distincts reconnus parmi ' + found +
         ' média(s) Telegram (' + inspectedPages + ' pages). ' +
         'Téléchargements bloqués pour éviter les doublons. ' +
         'Vérifie le dossier choisi et ses noms, ou retire-le pour ' +
         'reprendre sans comparaison locale.');
     }
-    job.detail = 'Dossier validé : ' + matched + '/' + folder.relevant +
-      ' fichier(s) trouvés · début des téléchargements manquants.';
+    job.detail = 'Dossier validé : ' + matched + '/' + folder.logicalMediaCount +
+      ' médias locaux distincts trouvés · début des téléchargements manquants.';
     bulkStatus(job);
   }
 
@@ -938,6 +1008,9 @@
       ...(job.folder ? [
         'Pré-vérification : ' + job.diskPreflightMatched + '/' +
           job.diskPreflightFound + ' médias correspondants',
+        'Médias locaux distincts (noms/tailles) : ' +
+          job.folder.logicalMediaCount + ' | Copies apparentes : ' +
+          job.folder.duplicateCopies,
         'Sur disque : ' + job.diskFound +
           ' | Absents malgré historique : ' + job.missingFromDisk,
         'Dossier vérifié : ' + job.folder.root + ' (' +
@@ -1236,7 +1309,7 @@
   function diagnostics() {
     const yes = x => x ? 'OK' : 'INDISPONIBLE';
     return [
-      'JKL Telegram Backup v0.2.8',
+      'JKL Telegram Backup v0.2.9',
       'URL : ' + location.href,
       'WebK : ' + yes(isWebK()),
       'Moteur renommage : ' + yes(typeof page.appDownloadManager?.downloadMedia === 'function'),
@@ -1324,7 +1397,7 @@
       '<button type="button" id="jkl-tg-toggle" aria-expanded="false"',
       ' style="cursor:grab;touch-action:none;user-select:none;border:1px solid #6faec9;background:#183d54;',
       'color:#fff;padding:8px 13px;border-radius:20px;font:600 13px system-ui,sans-serif">',
-      '↓ JKL Telegram Backup <small style="opacity:.75">v0.2.8</small>',
+      '↓ JKL Telegram Backup <small style="opacity:.75">v0.2.9</small>',
       '<span id="jkl-tg-state-chip" style="display:inline-block;margin-left:8px;',
       'padding:3px 7px;border:1px solid #617d8d;border-radius:14px;',
       'font:600 11px system-ui,sans-serif;vertical-align:middle">',
@@ -1554,8 +1627,8 @@
         toast('Diagnostic affiché dans la console (F12).', true);
       }
     });
-    document.documentElement.dataset.jklTelegramBackup = '0.2.8';
-    console.info(PREFIX, 'Panneau v0.2.8 initialisé. '+ diagnostics());
+    document.documentElement.dataset.jklTelegramBackup = '0.2.9';
+    console.info(PREFIX, 'Panneau v0.2.9 initialisé. '+ diagnostics());
   }
 
   document.addEventListener('contextmenu', e => captureTarget(e.target), true);
@@ -1585,7 +1658,7 @@
     mountDock();
     observer.observe(document.body, { childList: true, subtree: true });
     document.querySelectorAll('#bubble-contextmenu,.selection-wrapper').forEach(process);
-    console.info(`${PREFIX} v0.2.8 pret (WebK).`);
+    console.info(`${PREFIX} v0.2.9 pret (WebK).`);
   };
   if (document.body) start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
