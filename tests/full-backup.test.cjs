@@ -417,6 +417,107 @@ const {backupAll,getResult,mediaIdentity,getMediaInfo,reportForOpenChat,statusFo
   assert.equal(getResult().done,0,'Firefox suffixed copies are existing media');
   assert.equal(completed.length,beforeUniquified);
 
+
+  // Regression: real-world-shaped folder of 1,481 filenames, but only
+  // 464 distinct logical media. ALL labels and IDs below are synthetic.
+  // Never publish the user's actual directory listing in this public repo.
+  const pad = x => String(x).padStart(2, '0');
+  const shifted = (filename, seconds) => filename.replace(
+    / - (\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2}) - /,
+    (_, y, mo, d, h, mi, sec) => {
+      const dt = new Date(Date.UTC(+y, +mo-1, +d, +h, +mi, +sec + seconds));
+      return ' - ' + dt.getUTCFullYear() + '-' + pad(dt.getUTCMonth()+1) +
+        '-' + pad(dt.getUTCDate()) + '_' + pad(dt.getUTCHours()) +
+        '-' + pad(dt.getUTCMinutes()) + '-' + pad(dt.getUTCSeconds()) + ' - ';
+    }
+  );
+  const synthetic=[], syntheticExpected=[];
+  const baseDate='2026-04-12_11-15-00';
+  for(let n=0;n<464;n++) {
+    const isPhoto=n<432;
+    const original=isPhoto ? 'photo_' + (9000000+n) + '.jpg'
+      : 'clip_fictif_' + (n-432) + '.mp4';
+    const size=isPhoto ? 100000+n : 200000+n;
+    const baseName='Canal_Test - ' + baseDate + ' - ' + original;
+    const make = (offset, suffix) => {
+      const name=shifted(baseName,offset).replace(/(\.[^.]+)$/,suffix+'$1');
+      return {name,size,webkitRelativePath:'Canal_Test/' + name};
+    };
+    synthetic.push(make(0,''),make(1,n<105?'(1)':''),make(26,''));
+    if(n<89) synthetic.push(make(4,'(2)'));
+    syntheticExpected.push({
+      name:shifted(baseName, isPhoto ? 123456 : 12),
+      info:{media:isPhoto ? {_:'photo'} : {_:'document',size}}
+    });
+  }
+  assert.equal(synthetic.length,1481);
+  const local=indexLocalFolder(synthetic,{
+    peerId:'-10042',profile:'Canal_Test'
+  });
+  assert.equal(local.relevant,1481);
+  assert.equal(local.logicalMediaCount,464);
+  assert.equal(local.duplicateCopies,1017);
+  const usedLogical=new Set(), localContext={
+    peerId:'-10042',profile:'Canal_Test'
+  };
+  let localHits=0;
+  for(const entry of syntheticExpected) {
+    if(findExistingDiskFile(local,localContext,entry.name,
+        entry.info,usedLogical)) localHits++;
+  }
+  assert.equal(localHits,464,'shifted dates must not hide existing files');
+  assert.equal(usedLogical.size,464,
+    'each physical duplicate cluster proves only ONE Telegram media');
+  for(const entry of syntheticExpected) {
+    assert.equal(findExistingDiskFile(local,localContext,entry.name,
+      entry.info,usedLogical),false,
+      'existing copies must not be used to fake multiple Telegram identities');
+  }
+  for(let n=0;n<45;n++) {
+    assert.equal(findExistingDiskFile(local,localContext,
+      'Canal_Test - 2026-04-12_11-15-00 - photo_' + (9200000+n) + '.jpg',
+      {media:{_:'photo'}},new Set()),false);
+  }
+  assert.equal(findExistingDiskFile(local,
+    {peerId:'-10099',profile:'Canal_Test'},
+    syntheticExpected[0].name,syntheticExpected[0].info,new Set()),false,
+    'cannot reuse local files from a different conversation');
+  const sizeMismatchDoc=syntheticExpected[432];
+  assert.equal(findExistingDiskFile(local,localContext,sizeMismatchDoc.name,
+    {media:{_:'document',size:1}},new Set()),false);
+  const farDate=shifted(sizeMismatchDoc.name,3600);
+  assert.equal(findExistingDiskFile(local,localContext,farDate,
+    sizeMismatchDoc.info,new Set()),false,
+    'document original name and size alone do NOT prove a distant message');
+
+  // Integration: Telegram scan must skip existing files even when their
+  // filenames have different dates and no-space Firefox suffixes.
+  storage.clear();
+  currentUsername='official_channel';
+  title='Canal de test';
+  pages.inputMessagesFilterPhotoVideo[0]=[photo,video];
+  pages.inputMessagesFilterPhotoVideo[1]=[photo];
+  const changedNames=files.flatMap(f => [1,26,4].map((delta,idx)=>{
+    const original=shifted(f.name,delta);
+    const name=idx===1 ? original.replace(/(\.[^.]+)$/,'(1)$1') : original;
+    return {name,size:f.size,webkitRelativePath:'official_channel/'+name};
+  }));
+  const shiftedFolder=indexLocalFolder(changedNames,{
+    peerId:'-10042',profile:'official_channel'
+  });
+  assert.equal(shiftedFolder.relevant,9);
+  assert.equal(shiftedFolder.logicalMediaCount,3);
+  setFolder(shiftedFolder);
+  const beforeShifted=completed.length;
+  await backupAll();
+  assert.equal(getResult().complete,true);
+  assert.equal(getResult().diskPreflightMatched,3);
+  assert.equal(getResult().diskFound,3);
+  assert.equal(getResult().done,0);
+  assert.equal(completed.length,beforeShifted,
+    'shifted local timestamps cannot trigger unnecessary downloads');
+  clearFolder();
+
   // Prevent mass redownload of an unrelated folder containing plausible JKL
   // filenames: preflight must reject it before the FIRST GM_download call.
   storage.clear();
